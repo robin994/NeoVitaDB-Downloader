@@ -832,6 +832,10 @@ int downloadThread(unsigned int args, void *arg) {
 		if (package_download_failed) {
 			break;
 		}
+		if (response_code >= 400) { // Don't mistake an error page for the requested file
+			package_download_failed = true;
+			break;
+		}
 		if (reliable && (result == CURLE_HTTP_RETURNED_ERROR || (result != CURLE_OK && downloaded_bytes >= total_bytes))) {
 			package_download_failed = true;
 			break;
@@ -848,12 +852,12 @@ int downloadThread(unsigned int args, void *arg) {
 			break;
 		}
 	} while (downloaded_bytes < total_bytes);
-	if (!package_download_failed && !is_canceled && downloaded_bytes > 180 && total_bytes <= MEM_BUFFER_SIZE) {
+	if (!package_download_failed && !is_canceled && downloaded_bytes > 180 && total_bytes <= MEM_BUFFER_SIZE && fh < 0) {
 		fh = sceIoOpen(TEMP_DOWNLOAD_NAME, SCE_O_WRONLY | SCE_O_TRUNC | SCE_O_CREAT, 0777);
 		if (fh < 0 || sceIoWrite(fh, generic_mem_buffer, downloaded_bytes) !=
 			(int)downloaded_bytes)
 			package_download_failed = true;
-	} else if (reliable && downloaded_bytes <= 180) {
+	} else if (downloaded_bytes <= 180) { // Nothing has been written to file
 		package_download_failed = true;
 	}
 ABORT_DOWNLOAD:
