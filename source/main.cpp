@@ -3197,10 +3197,11 @@ skip_install:
 			old_ss_idx = -1;
 			cur_ss_idx = 0;
 			int shot_idx = 0;
+			bool has_shots = false; // LoadScreenshot needs at least one image
 			if (mode_idx == MODE_THEMES) {
 				ThemeSelection *node = (ThemeSelection *)hovered;
 				sprintf(download_link, "https://github.com/CatoTheYounger97/vitaDB_themes/raw/main/themes/%s/preview.png", node->name);
-				download_file(download_link, "Downloading screenshot", false, -1, -1, anti_burn_in_texture);
+				has_shots = download_file(download_link, "Downloading screenshot", false, -1, -1, anti_burn_in_texture);
 				sprintf(ss_path, "%sss0.png", catalog_dir);
 				sceIoRename(TEMP_DOWNLOAD_NAME, ss_path);
 			} else {
@@ -3221,12 +3222,12 @@ skip_install:
 					}
 				}
 				while (shot_idx < shot_num) {
-					download_file(shot_links[shot_idx], "Downloading screenshot", false, shot_idx + 1, shot_num, anti_burn_in_texture);
+					has_shots |= download_file(shot_links[shot_idx], "Downloading screenshot", false, shot_idx + 1, shot_num, anti_burn_in_texture);
 					sprintf(shot_links[shot_idx], "%sss%d.png", catalog_dir, shot_idx);
 					sceIoRename(TEMP_DOWNLOAD_NAME, shot_links[shot_idx++]);
 				}
 			}
-			screenshots_feature = FEATURE_ON;
+			screenshots_feature = has_shots ? FEATURE_ON : FEATURE_OFF;
 		}
 		
 		// Queued theme to install
