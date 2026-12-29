@@ -52,10 +52,12 @@ enum {
 	SORT_APPS_SMALLEST,
 	SORT_APPS_LARGEST,
 	SORT_APPS_HIGHEST_SCORE,
-	SORT_APPS_LOWEST_SCORE
+	SORT_APPS_LOWEST_SCORE,
+	SORT_APPS_HIGHEST_REVIEWERS_SCORE,
+	SORT_APPS_LOWEST_REVIEWERS_SCORE
 };
 
-extern const char *sort_modes_apps_str[11];
+extern const char *sort_modes_apps_str[13];
 
 enum {
 	SORT_THEMES_A_Z,
@@ -86,7 +88,7 @@ struct AppSelection {
 	char type[4];
 	char id[8];
 	char date[12];
-	char titleid[10];
+	char titleid[16];
 	char screenshots[512];
 	char source_page[192];
 	char release_page[192];
@@ -101,19 +103,23 @@ struct AppSelection {
 	char *requirements;
 	char data_link[128];
 	char url[256];
-	char folder[64];
+	char folder[128];
 	char added[12];
 	int state;
 	float score;
+	float review_score;
+	int review_count;
 	bool trophies;
 	uint8_t ai;
 	bool trusted;
 	bool direct;
+	bool nightly;
 	bool favorites;
 	bool search_filtered;
 	bool filtered;
 	uint8_t blacklisted;
 	bool has_data;
+	int64_t sort_key;
 	AppSelection *next_clash;
 	AppSelection *prev_clash;
 	AppSelection *next;
@@ -144,6 +150,7 @@ extern TrophySelection *trophies;
 extern bool update_detected;
 
 char *get_changelog(const char *file, char *id);
+bool tag_app_as_updated(AppSelection *app, bool is_psp);
 
 bool populate_apps_database(const char *file, bool is_psp);
 bool populate_apps_database_vitadb_legacy(const char *file, bool is_psp);

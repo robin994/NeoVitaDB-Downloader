@@ -88,6 +88,21 @@ It's also possible to add more blacklisted homebrews (for example, if you use a 
 
 ## Changelog
 
+### Unreleased
+- VitaDB basecode upgraded to v2.9:
+  - Faster boot, sorting, filtering and scrolling; app icons are now loaded asynchronously.
+  - Missing icons are downloaded in background (progress shown on the bottom right of the screen).
+  - Watching a trailer no longer stops animated backgrounds.
+  - More reliable downloads: failed or incomplete ones are no longer treated as successful.
+  - Added "Nightly Builds" filter; "AI Assisted Apps" filter no longer affects vibecoded apps.
+  - Certified reviews, reviewers score sorting and "Unreviewed Apps" filter (VitaDB catalog only).
+  - Fixed wrong changelogs on some apps and on PSP homebrews, and "Tag as Updated" not sticking on some apps.
+- Fixed data files not being offered properly and being fetched from the wrong source.
+- Fixed uninstallation of PSP homebrews not deleting their folder.
+- Fixed the app overwriting itself when installing the PSP homebrew sharing its same catalog id.
+- Fixed crashes with catalog entries having very long names.
+- AI assisted and vibecoded apps are now properly told apart on the VitaDB catalog.
+
 ### v.2.9.1
 - Fixed the self-update version
 - VitaDB basecode upgradet to v2.7

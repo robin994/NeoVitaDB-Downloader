@@ -43,10 +43,12 @@ void init_read_buffer() {
 }
 
 bool early_extract_zip_file(char *file, char *dir) {
-	init_progressbar_dialog("Extracting ShaRKF00D"); // Hardcoded for now since it's the sole instance of this function
 	unz_global_info global_info;
 	unz_file_info file_info;
 	unzFile zipfile = unzOpen(file);
+	if (!zipfile)
+		return false;
+	init_progressbar_dialog("Extracting ShaRKF00D"); // Hardcoded for now since it's the sole instance of this function
 	unzGetGlobalInfo(zipfile, &global_info);
 	unzGoToFirstFile(zipfile);
 	uint64_t total_extracted_bytes = 0;
@@ -180,6 +182,8 @@ bool extract_zip_file(char *file, char *dir, bool indexing, bool cancelable) {
 	unz_global_info global_info;
 	unz_file_info file_info;
 	unzFile zipfile = unzOpen(file);
+	if (!zipfile)
+		return false;
 	unzGetGlobalInfo(zipfile, &global_info);
 	unzGoToFirstFile(zipfile);
 	uint64_t total_extracted_bytes = 0;

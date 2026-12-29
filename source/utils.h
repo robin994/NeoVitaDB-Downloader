@@ -53,6 +53,14 @@ bool find_vpk_in_dir(const char *dir, char *out_path);
 uint64_t get_free_storage();
 uint64_t get_total_storage();
 
+char *get_value_from_json(char *dst, char *src, const char *val, char **new_ptr, size_t dst_size = (size_t)-1);
+
+// Reads a value in a fixed size buffer, truncating it if too long.
+template<size_t N>
+static inline char *read_json_field(char (&dst)[N], char *src, const char *val) {
+	return get_value_from_json(dst, src, val, nullptr, N);
+}
+
 char *unescape(char *src);
 void calculate_md5(SceUID fd, char *hash);
 

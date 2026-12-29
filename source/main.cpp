@@ -20,6 +20,8 @@
 #include <string>
 #include <locale>
 #include <codecvt>
+#include <vector>
+#include <atomic>
 #include <vitasdk.h>
 #include <vitaGL.h>
 #include <imgui_vita.h>
@@ -28,7 +30,6 @@
 #include <stdio.h>
 #include <malloc.h>
 #include <taihen.h>
-#include <curl/curl.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_mixer.h>
 #include "catalog.h"
@@ -40,6 +41,8 @@
 #include "network.h"
 #include "database.h"
 #include "renderer.h"
+#include "reviews.h"
+#include "preview_cache.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -52,10 +55,9 @@
 #define close_trailer() \
 	video_close(); \
 	if (has_animated_bg) { \
-		load_background(); \
+		has_animated_bg = video_resume_background("ux0:data/NeoVitaDB/bg.mp4"); \
 	} \
-	audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL); \
-	sceKernelStartThread(audio_thd, 0, NULL);
+	start_background_music();
 
 int _newlib_heap_size_user = 200 * 1024 * 1024;
 int filter_idx = 0;
@@ -108,7 +110,8 @@ int trophies_feature = FEATURE_OFF;
 
 SceUID trophy_thd;
 static int preview_width, preview_height, preview_x, preview_y;
-GLuint preview_icon = 0, preview_shot = 0, bg_image = 0, trp_icon = 0, star_icon = 0, crank_icon = 0, slop_icon = 0, empty_icon = 0;
+static GLuint missing_icon_texture = 0;
+GLuint preview_icon = 0, preview_shot = 0, bg_image = 0, trp_icon = 0, star_icon = 0, crank_icon = 0, ai_icon = 0, empty_icon = 0;
 
 static void restore_navigation_focus(ImGuiID item_id, const ImRect& item_rect) {
 	ImGuiContext *context = ImGui::GetCurrentContext();
@@ -129,29 +132,181 @@ static void restore_navigation_focus(ImGuiID item_id, const ImRect& item_rect) {
 	context->NavDisableMouseHover = true;
 }
 
-void load_preview(AppSelection *game) {
-	if (old_hovered == game)
+static ImVec4 get_score_color(double score) {
+	if (score < 60.0) {
+		return ImVec4(0.85f, 0.20f, 0.20f, 1.0f);
+	}
+	if (score < 70.0) {
+		return ImVec4(0.95f, 0.55f, 0.15f, 1.0f);
+	}
+	if (score < 80.0) {
+		return ImVec4(0.95f, 0.80f, 0.15f, 1.0f);
+	}
+	if (score < 90.0) {
+		return ImVec4(0.25f, 0.75f, 0.35f, 1.0f);
+	}
+
+	float pulse = (sinf((float)ImGui::GetTime() * 3.0f) + 1.0f) * 0.5f;
+	return ImVec4(0.25f + pulse * 0.20f, 0.75f + pulse * 0.25f, 0.35f + pulse * 0.20f, 1.0f);
+}
+
+static void draw_score_text(double score, const char *text) {
+	ImVec4 color = get_score_color(score);
+	if (score < 90.0) {
+		ImGui::TextColored(color, "%s", text);
 		return;
-	old_hovered = game;
-	
-	char banner_path[256];
+	}
+
+	ImVec2 pos = ImGui::GetCursorScreenPos();
+	ImDrawList *draw = ImGui::GetWindowDrawList();
+	float pulse = (sinf((float)ImGui::GetTime() * 3.0f) + 1.0f) * 0.5f;
+	float glow_alpha = 0.10f + pulse * 0.20f;
+	ImU32 glow = ImGui::ColorConvertFloat4ToU32(ImVec4(0.25f, 1.0f, 0.40f, glow_alpha));
+	draw->AddText(ImVec2(pos.x - 1.0f, pos.y), glow, text);
+	draw->AddText(ImVec2(pos.x + 1.0f, pos.y), glow, text);
+	draw->AddText(ImVec2(pos.x, pos.y - 1.0f), glow, text);
+	draw->AddText(ImVec2(pos.x, pos.y + 1.0f), glow, text);
+	ImGui::TextColored(color, "%s", text);
+}
+
+static const float REVIEWED_BADGE_RIGHT_X = 351.0f;
+
+static void draw_reviewed_title(const char *name, const ImVec2 &pos, float score) {
+	const float diamond_size = 12.0f;
+	const float name_gap = 6.0f;
+	const float score_gap = 5.0f;
+	const bool has_score = score >= 0.0f;
+
+	char score_label[16] = {};
+	if (has_score) {
+		sprintf(score_label, "%.1f", score);
+	}
+
+	float score_width = has_score ? ImGui::CalcTextSize(score_label).x : 0.0f;
+	float reserved = name_gap + diamond_size + (has_score ? score_gap + score_width : 0.0f);
+	float right = ImGui::GetWindowPos().x + REVIEWED_BADGE_RIGHT_X - 10.0f;
+	float available = right - pos.x - reserved;
+	if (available <= 0.0f) {
+		return;
+	}
+
+	ImDrawList *draw = ImGui::GetWindowDrawList();
+	ImU32 text_color = ImGui::GetColorU32(ImGuiCol_Text);
+	float name_width = ImGui::CalcTextSize(name).x;
+	float dots_width = ImGui::CalcTextSize("...").x;
+	bool truncated = name_width > available;
+	float visible_width = truncated ? available - dots_width - 2.0f : name_width;
+
+	if (visible_width > 0.0f) {
+		ImVec4 clip(pos.x, pos.y, pos.x + visible_width, pos.y + ImGui::GetFontSize());
+		draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), pos, text_color, name, nullptr, 0.0f, &clip);
+	}
+	if (truncated && available >= dots_width + 2.0f) {
+		draw->AddText(ImVec2(pos.x + available - dots_width, pos.y), text_color, "...");
+	}
+
+	float diamond_x = pos.x + (truncated ? available : name_width) + name_gap;
+	float cy = pos.y + ImGui::GetFontSize() * 0.5f;
+	ImVec4 score_color = has_score ? get_score_color(score) : ImVec4(0.65f, 0.80f, 0.92f, 1.0f);
+	ImU32 tint = ImGui::GetColorU32(score_color);
+	draw->AddQuadFilled(ImVec2(diamond_x + 6.0f, cy - 6.0f), ImVec2(diamond_x + 12.0f, cy), ImVec2(diamond_x + 6.0f, cy + 6.0f), ImVec2(diamond_x, cy), tint);
+
+	if (!has_score) {
+		return;
+	}
+
+	ImVec2 score_pos(diamond_x + diamond_size + score_gap, pos.y);
+	if (score >= 90.0f) {
+		float pulse = (sinf((float)ImGui::GetTime() * 3.0f) + 1.0f) * 0.5f;
+		ImU32 glow = ImGui::ColorConvertFloat4ToU32(ImVec4(0.25f, 1.0f, 0.40f, 0.10f + pulse * 0.20f));
+		draw->AddText(ImVec2(score_pos.x - 1.0f, score_pos.y), glow, score_label);
+		draw->AddText(ImVec2(score_pos.x + 1.0f, score_pos.y), glow, score_label);
+		draw->AddText(ImVec2(score_pos.x, score_pos.y - 1.0f), glow, score_label);
+		draw->AddText(ImVec2(score_pos.x, score_pos.y + 1.0f), glow, score_label);
+	}
+	draw->AddText(score_pos, tint, score_label);
+}
+
+static void get_preview_path(char *path, size_t size, AppSelection *game) {
 	if (mode_idx == MODE_THEMES) {
-		ThemeSelection *g = (ThemeSelection *)game;
-		sprintf(banner_path, "ux0:data/NeoVitaDB/previews/%s.png", g->name);
-	} else
-		sprintf(banner_path, "%sicons/%c%c/%s", catalog_dir, game->icon[0], game->icon[1], game->icon);
-	uint8_t *icon_data = stbi_load(banner_path, &preview_width, &preview_height, NULL, 4);
-	if (!icon_data) // missing/corrupt/never-downloaded icon (e.g. a 404 on the catalog) - fall back to our own icon rather than feeding a null/zero-size image to vitaGL
-		icon_data = stbi_load("app0:icon0.png", &preview_width, &preview_height, NULL, 4);
-	if (!preview_icon)
-		glGenTextures(1, &preview_icon);
-	glTextureImage2D(preview_icon, 0, GL_RGBA, preview_width, preview_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, icon_data);
-	float scale = MIN(PREVIEW_WIDTH / (float)preview_width, PREVIEW_HEIGHT / (float)preview_height);
-	preview_width = scale * (float)preview_width;
-	preview_height = scale * (float)preview_height;
-	preview_x = (PREVIEW_WIDTH - preview_width) / 2;
-	preview_y = (PREVIEW_HEIGHT - preview_height) / 2;
-	free(icon_data);
+		ThemeSelection *theme = (ThemeSelection *)game;
+		snprintf(path, size, "ux0:data/NeoVitaDB/previews/%s.png", theme->name);
+	} else {
+		snprintf(path, size, "%sicons/%c%c/%s", catalog_dir, game->icon[0], game->icon[1], game->icon);
+	}
+}
+
+// Certified reviews are available only for Vita homebrews listed on VitaDB.
+static int get_sort_modes_count() {
+	return mode_idx == MODE_VITA_HBS && using_vitadb_legacy ? sizeof(sort_modes_apps_str) / sizeof(*sort_modes_apps_str) : SORT_APPS_HIGHEST_REVIEWERS_SCORE;
+}
+
+static void prefetch_app_icon(AppSelection *app) {
+	if (!app_icon_is_missing(app->icon)) {
+		char path[256];
+		get_preview_path(path, sizeof(path), app);
+		preview_cache_prefetch(path);
+	}
+}
+
+static void show_preview_placeholder() {
+	preview_icon = 0;
+	if (mode_idx != MODE_THEMES) {
+		preview_icon = missing_icon_texture;
+		preview_width = preview_height = MIN(PREVIEW_WIDTH, PREVIEW_HEIGHT);
+		preview_x = (PREVIEW_WIDTH - preview_width) / 2;
+		preview_y = (PREVIEW_HEIGHT - preview_height) / 2;
+	}
+}
+
+void load_preview(AppSelection *game) {
+	if (old_hovered == game) {
+		return;
+	}
+	old_hovered = nullptr;
+	if (mode_idx != MODE_THEMES && app_icon_is_missing(game->icon)) {
+		show_preview_placeholder();
+		return;
+	}
+	char path[256];
+	get_preview_path(path, sizeof(path), game);
+	static bool cache_available = false;
+	if (!cache_available) {
+		cache_available = preview_cache_init();
+	}
+	GLuint texture = 0;
+	int width = 0, height = 0;
+	if (cache_available) {
+		if (!preview_cache_get(path, &texture, &width, &height)) {
+			show_preview_placeholder();
+			return;
+		}
+	} else {
+		// Only use the synchronous path if the cache worker could not start.
+		static GLuint fallback_texture = 0;
+		uint8_t *pixels = stbi_load(path, &width, &height, nullptr, 4);
+		if (pixels) {
+			if (!fallback_texture) {
+				glGenTextures(1, &fallback_texture);
+			}
+			glTextureImage2D(fallback_texture, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+			stbi_image_free(pixels);
+			texture = fallback_texture;
+		}
+	}
+	preview_icon = texture;
+	old_hovered = game;
+	if (!texture) {
+		show_preview_placeholder();
+		return;
+	}
+	if (width > 0 && height > 0) {
+		float scale = MIN(PREVIEW_WIDTH / (float)width, PREVIEW_HEIGHT / (float)height);
+		preview_width = scale * (float)width;
+		preview_height = scale * (float)height;
+		preview_x = (PREVIEW_WIDTH - preview_width) / 2;
+		preview_y = (PREVIEW_HEIGHT - preview_height) / 2;
+	}
 }
 
 void LoadScreenshot() {
@@ -199,7 +354,7 @@ void load_background() {
 		bg_image = 0;
 	}
 	if (sceIoGetstat("ux0:data/NeoVitaDB/bg.mp4", &st) >= 0)
-		has_animated_bg = video_open("ux0:data/NeoVitaDB/bg.mp4");
+		has_animated_bg = video_open_background("ux0:data/NeoVitaDB/bg.mp4");
 	if (!has_animated_bg) {
 		uint8_t *bg_data = stbi_load("ux0:data/NeoVitaDB/bg.png", &w, &h, NULL, 4);
 		if (bg_data) {
@@ -249,11 +404,13 @@ enum {
 	FILTER_VITA_APPS_FAVORITES,
 	FILTER_VITA_APPS_NON_FREEWARE,
 	FILTER_VITA_APPS_TROPHY,
+	FILTER_VITA_APPS_UNREVIEWED,
 	FILTER_VITA_APPS_NOT_INSTALLED,
 	FILTER_VITA_APPS_OUTDATED,
 	FILTER_VITA_APPS_INSTALLED,
 	FILTER_VITA_APPS_AI_ASSISTED,
 	FILTER_VITA_APPS_VIBECODED,
+	FILTER_VITA_APPS_NIGHTLY,
 	FILTER_VITA_APPS_NOT_TRUSTED,
 	FILTER_VITA_APPS_TRUSTED
 };
@@ -266,16 +423,18 @@ const char *filter_vita_apps_modes[] = {
 	"Favorites Apps",
 	"Non Freeware Apps",
 	"Apps with Trophies",
+	"Unreviewed Apps",
 	"Not Installed Apps",
 	"Outdated Apps",
 	"Installed Apps",
 	"AI Assisted Apps",
 	"Vibecoded Apps",
+	"Nightly Builds",
 	"Not Trusted Apps",
 	"Trusted Apps",
 };
 
-bool filter_vita_apps_states[] = {true, true, true, true, true, true, true, true, true, true, true, true, true, true};
+bool filter_vita_apps_states[] = {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
 
 enum {
 	FILTER_PSP_APPS_GAME,
@@ -289,6 +448,7 @@ enum {
 	FILTER_PSP_APPS_INSTALLED,
 	FILTER_PSP_APPS_AI_ASSISTED,
 	FILTER_PSP_APPS_VIBECODED,
+	FILTER_PSP_APPS_NIGHTLY,
 	FILTER_PSP_APPS_NOT_TRUSTED,
 	FILTER_PSP_APPS_TRUSTED,
 };
@@ -305,11 +465,12 @@ const char *filter_psp_apps_modes[] = {
 	"Installed Apps",
 	"AI Assisted Apps",
 	"Vibecoded Apps",
+	"Nightly Builds",
 	"Not Trusted Apps",
 	"Trusted Apps"
 };
 
-bool filter_psp_apps_states[] = {true, true, true, true, true, true, true, true, true, true, true, true, true};
+bool filter_psp_apps_states[] = {true, true, true, true, true, true, true, true, true, true, true, true, true, true};
 
 enum {
 	FILTER_THEMES_ALL,
@@ -380,13 +541,23 @@ bool filterVitaApps(AppSelection *p) {
 					filter_ret(true)
 				}
 				break;
+			case FILTER_VITA_APPS_UNREVIEWED:
+				if (using_vitadb_legacy && p->review_count <= 0) {
+					filter_ret(true)
+				}
+				break;
 			case FILTER_VITA_APPS_AI_ASSISTED:
-				if (p->ai != APP_HUMAN_MADE) {
+				if (p->ai == APP_AI_ASSISTED) {
 					filter_ret(true)
 				}
 				break;
 			case FILTER_VITA_APPS_VIBECODED:
 				if (p->ai == APP_VIBECODED) {
+					filter_ret(true)
+				}
+				break;
+			case FILTER_VITA_APPS_NIGHTLY:
+				if (p->nightly) {
 					filter_ret(true)
 				}
 				break;
@@ -452,7 +623,7 @@ bool filterPspApps(AppSelection *p) {
 				}
 				break;
 			case FILTER_PSP_APPS_AI_ASSISTED:
-				if (p->ai != APP_HUMAN_MADE) {
+				if (p->ai == APP_AI_ASSISTED) {
 					filter_ret(true)
 				}
 				break;
@@ -460,7 +631,12 @@ bool filterPspApps(AppSelection *p) {
 				if (p->ai == APP_VIBECODED) {
 					filter_ret(true)
 				}
-				break;				
+				break;
+			case FILTER_PSP_APPS_NIGHTLY:
+				if (p->nightly) {
+					filter_ret(true)
+				}
+				break;
 			case FILTER_PSP_APPS_NOT_TRUSTED:
 				if (!p->trusted) {
 					filter_ret(true)
@@ -488,7 +664,7 @@ bool filterThemes(ThemeSelection *p) {
 	}
 }
 
-volatile bool kill_audio_thread = false;
+static std::atomic<bool> kill_audio_thread{false};
 static int musicThread(unsigned int args, void *arg) {
 	// Starting background music
 	SceUID f = sceIoOpen("ux0:/data/NeoVitaDB/bg.ogg", SCE_O_RDONLY, 0777);
@@ -504,7 +680,7 @@ static int musicThread(unsigned int args, void *arg) {
 		mus = Mix_LoadMUS_RW(rw, 0);
 		Mix_PlayMusic(mus, -1);
 	} else {
-		return sceKernelExitDeleteThread(0);
+		return 0;
 	}
 	while (!kill_audio_thread) {
 		sceKernelDelayThread(1000);
@@ -512,8 +688,25 @@ static int musicThread(unsigned int args, void *arg) {
 	Mix_HaltMusic();
 	Mix_FreeMusic(mus);
 	vglFree(audio_buffer);
-	kill_audio_thread = false;
-	return sceKernelExitDeleteThread(0);
+	return 0;
+}
+
+static void start_background_music() {
+	kill_audio_thread.store(false);
+	audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL);
+	if (audio_thd >= 0 && sceKernelStartThread(audio_thd, 0, NULL) < 0) {
+		sceKernelDeleteThread(audio_thd);
+		audio_thd = -1;
+	}
+}
+
+static void stop_background_music() {
+	if (audio_thd >= 0) {
+		kill_audio_thread.store(true);
+		sceKernelWaitThreadEnd(audio_thd, NULL, NULL);
+		sceKernelDeleteThread(audio_thd);
+		audio_thd = -1;
+	}
 }
 
 float *bg_attributes = nullptr;
@@ -521,11 +714,13 @@ void draw_background() {
 	if (!bg_attributes)
 		bg_attributes = (float*)malloc(sizeof(float) * 22);
 
+	float bg_u = 1.0f, bg_v = 1.0f;
 	if (has_animated_bg) {
-		int anim_w, anim_h;
-		GLuint anim_bg = video_get_frame(&anim_w, &anim_h);
-		if (anim_bg == 0xDEADBEEF)
+		GLuint anim_bg = video_get_background_frame(&bg_u, &bg_v);
+		if (anim_bg == 0xDEADBEEF) {
+			glClear(GL_COLOR_BUFFER_BIT);
 			return;
+		}
 		glBindTexture(GL_TEXTURE_2D, anim_bg);
 	} else {
 		glBindTexture(GL_TEXTURE_2D, bg_image);
@@ -552,12 +747,12 @@ void draw_background() {
 	
 	bg_attributes[12] = 0.0f;
 	bg_attributes[13] = 0.0f;
-	bg_attributes[14] = 1.0f;
+	bg_attributes[14] = bg_u;
 	bg_attributes[15] = 0.0f;
 	bg_attributes[16] = 0.0f;
-	bg_attributes[17] = 1.0f;
-	bg_attributes[18] = 1.0f;
-	bg_attributes[19] = 1.0f;
+	bg_attributes[17] = bg_v;
+	bg_attributes[18] = bg_u;
+	bg_attributes[19] = bg_v;
 	vglTexCoordPointerMapped(&bg_attributes[12]);
 	
 	uint16_t *bg_indices = (uint16_t*)&bg_attributes[20];
@@ -680,29 +875,20 @@ void install_theme(ThemeSelection *g) {
 	sceIoRemove("ux0:data/NeoVitaDB/font.ttf");
 	
 	// Kill old audio playback
-	SceKernelThreadInfo info;
-	info.size = sizeof(SceKernelThreadInfo);
-	int res = sceKernelGetThreadInfo(audio_thd, &info);
-	if (res >= 0) {
-		kill_audio_thread = true;
-		while (sceKernelGetThreadInfo(audio_thd, &info) >= 0) {
-			sceKernelDelayThread(1000);
-		}
-	}
+	stop_background_music();
 
 	//Start new background audio playback
 	if (g->has_music[0] == '1') {
 		sprintf(fname, "ux0:data/NeoVitaDB/themes/%s/bg.ogg", g->name);
 		if (sceIoGetstat(fname, &st) >= 0) {
 			copy_file(fname, "ux0:data/NeoVitaDB/bg.ogg");
-			audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL);
-			sceKernelStartThread(audio_thd, 0, NULL);
+			start_background_music();
 		}
 	}
 	
 	// Kill old animated background
 	if (has_animated_bg)
-		video_close();
+		video_close_background();
 	
 	// Load new background image
 	switch (g->bg_type[0]) {
@@ -769,15 +955,7 @@ void install_theme_from_shuffle(bool boot) {
 
 	// Kill old audio playback
 	if (!boot) {
-		SceKernelThreadInfo info;
-		info.size = sizeof(SceKernelThreadInfo);
-		int res = sceKernelGetThreadInfo(audio_thd, &info);
-		if (res >= 0) {
-			kill_audio_thread = true;
-			while (sceKernelGetThreadInfo(audio_thd, &info) >= 0) {
-				sceKernelDelayThread(1000);
-			}
-		}
+		stop_background_music();
 	}
 
 	//Start new background audio playback
@@ -786,14 +964,13 @@ void install_theme_from_shuffle(bool boot) {
 	if (sceIoGetstat(fname, &st) >= 0) {
 		copy_file(fname, "ux0:data/NeoVitaDB/bg.ogg");
 		if (!boot) {
-			audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL);
-			sceKernelStartThread(audio_thd, 0, NULL);
+			start_background_music();
 		}
 	}
 
 	// Kill old animated background
 	if (has_animated_bg && !boot)
-		video_close();
+		video_close_background();
 
 	// Load new background image
 	sprintf(fname, "ux0:data/NeoVitaDB/themes/%s/bg.png", name);
@@ -838,6 +1015,22 @@ typedef struct {
 	uint8_t type;
 	uint32_t size;
 } entry;
+
+static void download_app_list(SceKernelThreadEntry entry, char *message, GLuint background = 0) {
+	SceUID thread = sceKernelCreateThread("Apps List Downloader", entry, 0x10000100, 0x100000, 0, 0, nullptr);
+	if (thread < 0) {
+		return;
+	}
+	if (sceKernelStartThread(thread, 0, nullptr) >= 0) {
+		int result;
+		do {
+			draw_downloader_dialog(downloader_pass, downloaded_bytes, total_bytes, message, 1, true, background);
+			SceUInt timeout = 1;
+			result = sceKernelWaitThreadEnd(thread, nullptr, &timeout);
+		} while (result == SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+	}
+	sceKernelDeleteThread(thread);
+}
 
 int vdb_main(unsigned int argc, void* argv);
 
@@ -891,7 +1084,6 @@ int vdb_main(unsigned int argc, void* argv) {
 		initparam.flags = 0;
 		sceNetInit(&initparam);
 	}
-	curl_global_init(CURL_GLOBAL_ALL);
 	
 	// Initializing extractors
 	init_read_buffer();
@@ -914,6 +1106,8 @@ int vdb_main(unsigned int argc, void* argv) {
 	if (ret != SCE_NETCTL_STATE_CONNECTED)
 		early_fatal_error("Error: You need an Internet connection to run this application.");
 	sceNetCtlTerm();
+	if (!init_network())
+		early_fatal_error("Error: Could not initialize the network downloader.");
 	
 	// Checking for libshacccg.suprx existence
 	bool use_ur0_config = false;
@@ -1051,8 +1245,17 @@ extract_libshacccg:
 
 	glGenTextures(1, &empty_icon);
 	
-	// Load trophy icon
+	// Load placeholder for missing app icons
 	int w, h;
+	const uint8_t white[] = {255, 255, 255, 255};
+	uint8_t *placeholder_data = stbi_load("app0:icon0.png", &w, &h, NULL, 4);
+	if (!placeholder_data)
+		w = h = 1;
+	glGenTextures(1, &missing_icon_texture);
+	glTextureImage2D(missing_icon_texture, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, placeholder_data ? placeholder_data : white);
+	free(placeholder_data);
+
+	// Load trophy icon
 	uint8_t *icon_data = stbi_load("app0:trophy.png", &w, &h, NULL, 4);
 	glGenTextures(1, &trp_icon);
 	glTextureImage2D(trp_icon, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, icon_data);
@@ -1064,10 +1267,10 @@ extract_libshacccg:
 	glTextureImage2D(crank_icon, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, icon_data);
 	free(icon_data);
 	
-	// Load slop icon
-	icon_data = stbi_load("app0:slop.png", &w, &h, NULL, 4);
-	glGenTextures(1, &slop_icon);
-	glTextureImage2D(slop_icon, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, icon_data);
+	// Load AI icon
+	icon_data = stbi_load("app0:ai.png", &w, &h, NULL, 4);
+	glGenTextures(1, &ai_icon);
+	glTextureImage2D(ai_icon, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, icon_data);
 	free(icon_data);	
 	
 	// Load star icon
@@ -1078,9 +1281,6 @@ extract_libshacccg:
 
 	// Initializing dear ImGui
 	ImGui::CreateContext();
-	SceKernelThreadInfo info;
-	info.size = sizeof(SceKernelThreadInfo);
-	int res = 0;
 	ImGui_ImplVitaGL_Init_Extended();
 	if (sceIoGetstat("ux0:/data/NeoVitaDB/font.ttf", &st) >= 0)
 		ImGui::GetIO().Fonts->AddFontFromFileTTF("ux0:/data/NeoVitaDB/font.ttf", 16.0f);
@@ -1096,8 +1296,7 @@ extract_libshacccg:
 	sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_STOP);
 	
 	// Start background audio playback
-	audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL);
-	sceKernelStartThread(audio_thd, 0, NULL);
+	start_background_music();
 	
 	// First-boot disclaimer: must be accepted before anything else runs.
 	// Declining closes the app immediately without writing the acceptance
@@ -1187,13 +1386,7 @@ extract_libshacccg:
 	sprintf(apps_json_path, "%sapps.json", catalog_dir);
 	if (strlen(boot_params) == 0) {
 		if (!(pad.buttons & SCE_CTRL_RTRIGGER) || sceIoGetstat(apps_json_path, &st) < 0) {
-			SceUID thd = sceKernelCreateThread("Apps List Downloader", &appListThread, 0x10000100, 0x100000, 0, 0, NULL);
-			sceKernelStartThread(thd, 0, NULL);
-			do {
-				draw_downloader_dialog(downloader_pass, downloaded_bytes, total_bytes, "Downloading apps list", 1, true);
-				res = sceKernelGetThreadInfo(thd, &info);
-			} while (info.status <= SCE_THREAD_DORMANT && res >= 0);
-			sceKernelWaitThreadEnd(thd, NULL, NULL);
+			download_app_list(appListThread, "Downloading apps list");
 		}
 		is_vitadb_online = using_vitadb_legacy ? populate_apps_database_vitadb_legacy(apps_json_path, false) : populate_apps_database(apps_json_path, false);
 	} else {
@@ -1212,13 +1405,7 @@ extract_libshacccg:
 		if (strlen(boot_params) == 0) {
 			sprintf(apps_json_path, "%sapps.json", catalog_dir);
 			if (sceIoGetstat(apps_json_path, &st) < 0) {
-				SceUID thd = sceKernelCreateThread("Apps List Downloader", &appListThread, 0x10000100, 0x100000, 0, 0, NULL);
-				sceKernelStartThread(thd, 0, NULL);
-				do {
-					draw_downloader_dialog(downloader_pass, downloaded_bytes, total_bytes, "Downloading apps list", 1, true);
-					res = sceKernelGetThreadInfo(thd, &info);
-				} while (info.status <= SCE_THREAD_DORMANT && res >= 0);
-				sceKernelWaitThreadEnd(thd, NULL, NULL);
+				download_app_list(appListThread, "Downloading apps list");
 			}
 			is_vitadb_online = populate_apps_database(apps_json_path, false);
 		} else {
@@ -1245,6 +1432,9 @@ extract_libshacccg:
 	char right_str[64];
 	bool show_changelog = false;
 	bool show_requirements = false;
+	bool show_reviews = false;
+	char reviews_view_id[8] = {};
+	char reviews_view_name[192] = {};
 	bool calculate_right_len = true;
 	bool go_to_top = false;
 	bool fast_increment = false;
@@ -1264,6 +1454,16 @@ extract_libshacccg:
 	AppSelection *decremented_app = nullptr;
 	ThemeSelection *to_install = nullptr;
 	int decrement_stack_idx = 0;
+	std::vector<AppSelection *> visible_apps;
+	std::vector<ThemeSelection *> visible_themes;
+	std::vector<int> button_ids;
+	visible_apps.reserve(2048);
+	visible_themes.reserve(512);
+	button_ids.reserve(2048);
+	uint64_t cached_free_space = 0;
+	uint64_t cached_total_space = 0;
+	uint64_t last_storage_update = 0;
+	int last_storage_mode = -1;
 
 	while (!update_detected) {
 		if (old_sort_idx != sort_idx) {
@@ -1276,9 +1476,7 @@ extract_libshacccg:
 		
 		glClear(GL_COLOR_BUFFER_BIT);
 		if (bg_image || has_animated_bg) {
-			if (trailer_feature != FEATURE_ON || !has_animated_bg) {
-				draw_background();
-			}
+			draw_background();
 		}
 
 		ImGui_ImplVitaGL_NewFrame();
@@ -1420,6 +1618,8 @@ extract_libshacccg:
 				for (int n = 0; n < sizeof(filter_vita_apps_modes) / sizeof(*filter_vita_apps_modes); n++) {
 					if (n == FILTER_VITA_APPS_FAVORITES || n == FILTER_VITA_APPS_NOT_INSTALLED || n == FILTER_VITA_APPS_AI_ASSISTED)
 						ImGui::Separator();
+					if (n == FILTER_VITA_APPS_UNREVIEWED && !using_vitadb_legacy)
+						continue;
 					if (ImGui::Checkbox(filter_vita_apps_modes[n], &filter_vita_apps_states[n])) {
 						filters_dirty = true;
 					}
@@ -1471,8 +1671,9 @@ extract_libshacccg:
 				ImGui::EndCombo();
 			}
 		} else {
+			const int sort_count = get_sort_modes_count();
 			if (ImGui::BeginCombo("##combo2", sort_modes_apps_str[sort_idx])) {
-				for (int n = 0; n < sizeof(sort_modes_apps_str) / sizeof(*sort_modes_apps_str); n++) {
+				for (int n = 0; n < sort_count; n++) {
 					bool is_selected = sort_idx == n;
 					if (ImGui::Selectable(sort_modes_apps_str[n], is_selected))
 						sort_idx = n;
@@ -1490,20 +1691,38 @@ extract_libshacccg:
 		ImGui::Separator();
 		
 		if (mode_idx == MODE_THEMES) {
-			ThemeSelection *g = themes;
-			filtered_entries = 0;
-			int increment_idx = 0;
-			is_app_hovered = false;
-			ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
-			while (g) {
+			visible_themes.clear();
+			for (ThemeSelection *g = themes; g; g = g->next) {
 				if (filterThemes(g)) {
-					g = g->next;
 					continue;
 				}
 				if (dirty_filter) {
 					g->search_filtered = app_name_filter[0] != 0 && !(strcasestr(g->name, app_name_filter) || strcasestr(g->author, app_name_filter) || strcasestr(g->desc, app_name_filter));
 				}
 				if (!g->search_filtered) {
+					visible_themes.push_back(g);
+				}
+			}
+			filtered_entries = (int)visible_themes.size();
+			int increment_idx = 0;
+			is_app_hovered = false;
+			ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+			bool clip_rows = !fast_increment && !fast_decrement;
+			ImGuiListClipper clipper;
+			if (clip_rows) {
+				clipper.Begin(filtered_entries);
+			}
+			for (;;) {
+				int first = 0, last = filtered_entries;
+				if (clip_rows) {
+					if (!clipper.Step()) {
+						break;
+					}
+					first = clipper.DisplayStart;
+					last = clipper.DisplayEnd;
+				}
+				for (int row = first; row < last; row++) {
+					ThemeSelection *g = visible_themes[row];
 					float y = ImGui::GetCursorPosY() + 3.0f;
 					bool is_shuffle = false;
 					if (g->shuffle) {
@@ -1540,7 +1759,7 @@ extract_libshacccg:
 						increment_idx++;
 						ImGui::GetCurrentContext()->NavId = ImGui::GetCurrentContext()->CurrentWindow->DC.LastItemId;
 						ImGui::SetScrollHere();
-						if (increment_idx == 21 || g->next == nullptr)
+						if (increment_idx == 21 || row + 1 == filtered_entries)
 							increment_idx = 0;
 					} else if (fast_decrement) {
 						if (!decremented_app)
@@ -1569,34 +1788,70 @@ extract_libshacccg:
 						ImGui::Text("Unknown");
 						break;
 					}
-					filtered_entries++;
 				}
-				g = g->next;
+				if (!clip_rows) {
+					break;
+				}
 			}
 		} else {
-			AppSelection *g = mode_idx == MODE_VITA_HBS ? apps : psp_apps;
-			filtered_entries = 0;
-			int increment_idx = 0;
+			visible_apps.clear();
+			button_ids.clear();
 			int btn_idx = 0;
-			is_app_hovered = false;
-			ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
-			while (g) {
+			for (AppSelection *g = mode_idx == MODE_VITA_HBS ? apps : psp_apps; g; g = g->next) {
 				if (mode_idx == MODE_VITA_HBS ? filterVitaApps(g) : filterPspApps(g)) {
-					g = g->next;
 					continue;
 				}
 				if (dirty_filter) {
 					g->search_filtered = app_name_filter[0] != 0 && !(strcasestr(g->name, app_name_filter) || strcasestr(g->author, app_name_filter) || strcasestr(g->desc, app_name_filter));
 				}
 				if (!g->search_filtered) {
+					visible_apps.push_back(g);
+					button_ids.push_back((g->trophies || g->favorites || g->ai) ? btn_idx++ : -1);
+				}
+			}
+			filtered_entries = (int)visible_apps.size();
+			int increment_idx = 0;
+			is_app_hovered = false;
+			ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+			bool clip_rows = !fast_increment && !fast_decrement;
+			ImGuiListClipper clipper;
+			if (clip_rows) {
+				clipper.Begin(filtered_entries);
+			}
+			for (;;) {
+				int first = 0, last = filtered_entries;
+				if (clip_rows) {
+					if (!clipper.Step()) {
+						break;
+					}
+					first = clipper.DisplayStart;
+					last = clipper.DisplayEnd;
+				}
+				for (int row = first; row < last; row++) {
+					AppSelection *g = visible_apps[row];
 					float y = ImGui::GetCursorPosY() + 3.0f;
 					char lbl[128];
 					const char *button_label = g->name;
-					if (g->trophies || g->favorites || g->ai) {
-						sprintf(lbl, "##%d", btn_idx++);
+					if (button_ids[row] >= 0) {
+						sprintf(lbl, "##%d", button_ids[row]);
 						button_label = lbl;
 					}
-					if (ImGui::Button(button_label, ImVec2(-1.0f, 0.0f))) {
+					bool has_reviews = mode_idx == MODE_VITA_HBS && g->review_count > 0;
+					bool titled_button = has_reviews && button_ids[row] < 0;
+					if (titled_button) {
+						ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+					}
+					bool clicked = ImGui::Button(button_label, ImVec2(-1.0f, 0.0f));
+					if (titled_button) {
+						ImGui::PopStyleColor();
+					}
+					ImVec2 button_min = ImGui::GetItemRectMin();
+					ImVec2 button_max = ImGui::GetItemRectMax();
+					if (titled_button) {
+						ImVec2 title_pos(button_min.x + ImGui::GetStyle().FramePadding.x, button_min.y + (button_max.y - button_min.y - ImGui::GetFontSize()) * 0.5f);
+						draw_reviewed_title(g->name, title_pos, g->review_score);
+					}
+					if (clicked) {
 						to_download = g;
 						restore_app_focus = g;
 					}
@@ -1606,19 +1861,20 @@ extract_libshacccg:
 						hovered_app_id = ImGui::GetCurrentContext()->CurrentWindow->DC.LastItemId;
 						hovered_app_rect = ImGui::GetCurrentContext()->CurrentWindow->DC.LastItemRect;
 						hovered_app_rect.Translate(ImVec2(-ImGui::GetWindowPos().x, -ImGui::GetWindowPos().y));
-						if (fast_increment)
+						if (fast_increment) {
 							increment_idx = 1;
-						else if (fast_decrement) {
-							if (decrement_stack_idx == 0)
+						} else if (fast_decrement) {
+							if (decrement_stack_idx == 0) {
 								fast_decrement = false;
-							else
+							} else {
 								decremented_app = decrement_stack[decrement_stack_idx >= 20 ? (decrement_stack_idx - 20) : 0];
+							}
 						}
 					} else if (increment_idx) {
 						increment_idx++;
 						ImGui::GetCurrentContext()->NavId = ImGui::GetCurrentContext()->CurrentWindow->DC.LastItemId;
 						ImGui::SetScrollHere();
-						if (increment_idx == 21 || g->next == nullptr)
+						if (increment_idx == 21 || row + 1 == filtered_entries)
 							increment_idx = 0;
 					} else if (fast_decrement) {
 						if (!decremented_app)
@@ -1658,7 +1914,7 @@ extract_libshacccg:
 					if (g->ai) {
 						next_row = ImGui::GetCursorPosY();
 						ImGui::SetCursorPosY(y - 2.0f);
-						ImGui::Image(g->ai == 1 ? (void*)crank_icon : (void*)slop_icon, ImVec2(20, 20));
+						ImGui::Image(g->ai == 1 ? (void*)crank_icon : (void*)ai_icon, ImVec2(20, 20));
 						reset_cursor = true;
 						x_offs += 20.0f;
 						ImGui::SameLine();
@@ -1684,12 +1940,17 @@ extract_libshacccg:
 					}
 					if (reset_cursor) {
 						ImGui::SetCursorPos(ImVec2(x_offs, y));
-						ImGui::Text(g->name);
+						if (has_reviews) {
+							draw_reviewed_title(g->name, ImGui::GetCursorScreenPos(), g->review_score);
+						} else {
+							ImGui::Text(g->name);
+						}
 						ImGui::SetCursorPosY(next_row);
 					}
-					filtered_entries++;
 				}
-				g = g->next;
+				if (!clip_rows) {
+					break;
+				}
 			}
 		}
 		filters_dirty = false;
@@ -1699,7 +1960,30 @@ extract_libshacccg:
 			fast_decrement = false;
 		fast_increment = false;
 		ImGui::End();
-		
+		// Predecode nearby icons so normal navigation does not block the render thread.
+		if (hovered && (mode_idx == MODE_VITA_HBS || mode_idx == MODE_PSP_HBS)) {
+			static AppSelection *last_prefetched = nullptr;
+			if (last_prefetched != hovered) {
+				last_prefetched = hovered;
+				for (size_t i = 0; i < visible_apps.size(); i++) {
+					if (visible_apps[i] == hovered) {
+						for (int distance = 5; distance >= 1; distance--) {
+							if (i + distance < visible_apps.size()) {
+								prefetch_app_icon(visible_apps[i + distance]);
+							}
+						}
+						for (int distance = 2; distance >= 1; distance--) {
+							if (i >= (size_t)distance) {
+								prefetch_app_icon(visible_apps[i - distance]);
+							}
+						}
+						prefetch_app_icon(hovered);
+						break;
+					}
+				}
+			}
+		}
+
 		if (bg_image || has_animated_bg)
 			ImGui::SetNextWindowBgAlpha(0.3f);
 		ImGui::SetNextWindowPos(ImVec2(553, 21), ImGuiSetCond_Always);
@@ -1709,7 +1993,11 @@ extract_libshacccg:
 			if (mode_idx == MODE_THEMES) {
 				load_preview(hovered);
 				ImGui::SetCursorPos(ImVec2(preview_x + PREVIEW_PADDING_THEME, preview_y + PREVIEW_PADDING));
-				ImGui::Image((void*)preview_icon, ImVec2(preview_width, preview_height));
+				if (preview_icon) {
+					ImGui::Image((void*)preview_icon, ImVec2(preview_width, preview_height));
+				} else {
+					ImGui::Dummy(ImVec2(PREVIEW_WIDTH, PREVIEW_HEIGHT));
+				}
 				ThemeSelection *node = (ThemeSelection *)hovered;
 				ImGui::TextColored(TextLabel, "Author:");
 				ImGui::TextWrapped(node->author);
@@ -1746,11 +2034,17 @@ extract_libshacccg:
 				load_preview(hovered);
 				ImGui::SetCursorPos(ImVec2(preview_x + PREVIEW_PADDING, preview_y + PREVIEW_PADDING));
 				if (mode_idx == MODE_VITA_HBS) {
-					ImGui::Image((void*)draw_bubble_icon(preview_icon), ImVec2(preview_width, preview_height));
+					if (preview_icon) {
+						ImGui::Image((void*)draw_bubble_icon(preview_icon), ImVec2(preview_width, preview_height));
+					}
 					ImGui::SetCursorPosY(100);
 					ImGui::SetCursorPosX(140);
 				} else {
-					ImGui::Image((void*)preview_icon, ImVec2(preview_width, preview_height));
+					if (preview_icon) {
+						ImGui::Image((void*)preview_icon, ImVec2(preview_width, preview_height));
+					} else {
+						ImGui::Dummy(ImVec2(PREVIEW_WIDTH, PREVIEW_HEIGHT));
+					}
 				}
 				ImGui::TextColored(TextLabel, "Size:");
 				if (mode_idx == MODE_VITA_HBS) {
@@ -1814,30 +2108,9 @@ extract_libshacccg:
 						ImGui::TextColored(TextLabel, "Game Score:");
 						ImGui::SetCursorPosY(116);
 						ImGui::SetCursorPosX(320);
-						if (hovered->score < 60.0f)
-							ImGui::TextColored(ImVec4(0.85f, 0.20f, 0.20f, 1.0f), "%.1f", hovered->score);
-						else if (hovered->score < 70.0f)
-							ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f), "%.1f", hovered->score);
-						else if (hovered->score < 80.0f)
-							ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.15f, 1.0f), "%.1f", hovered->score);
-						else if (hovered->score < 90.0f)
-							ImGui::TextColored(ImVec4(0.25f, 0.75f, 0.35f, 1.0f), "%.1f", hovered->score);
-						else {
-							float t = (float)ImGui::GetTime();
-							float pulse = (sinf(t * 3.0f) + 1.0f) * 0.5f;
-							ImVec4 green(0.25f + pulse * 0.20f, 0.75f + pulse * 0.25f, 0.35f + pulse * 0.20f, 1.0f);
-							ImVec2 pos = ImGui::GetCursorScreenPos();
-							char score_text[32];
-							sprintf(score_text, "%.1f", hovered->score);
-							ImDrawList *draw = ImGui::GetWindowDrawList();
-							float glow_alpha = 0.10f + pulse * 0.20f;
-							ImU32 glow = ImGui::ColorConvertFloat4ToU32(ImVec4(0.25f, 1.0f, 0.40f, glow_alpha));
-							draw->AddText(ImVec2(pos.x - 1.0f, pos.y), glow, score_text);
-							draw->AddText(ImVec2(pos.x + 1.0f, pos.y), glow, score_text);
-							draw->AddText(ImVec2(pos.x, pos.y - 1.0f), glow, score_text);
-							draw->AddText(ImVec2(pos.x, pos.y + 1.0f), glow, score_text);
-							ImGui::TextColored(green, "%.1f", hovered->score);
-						}
+						char score_text[32];
+						sprintf(score_text, "%.1f", hovered->score);
+						draw_score_text(hovered->score, score_text);
 					}
 					if (hovered->state != APP_UNTRACKED) {
 						ImGui::SetCursorPosY(164);
@@ -1904,9 +2177,21 @@ extract_libshacccg:
 			ImGui::Text("Current sorting mode: %s", sort_modes_apps_str[sort_idx]);
 		}
 		ImGui::SetCursorPosY(502);
-		uint64_t total_space = get_total_storage();
-		uint64_t free_space = get_free_storage();
-		ImGui::Text("Free storage: %.2f %s / %.2f %s", format_size(free_space), format_size_str(free_space), format_size(total_space), format_size_str(total_space));
+		uint64_t storage_time = sceKernelGetSystemTimeWide();
+		if (last_storage_mode != mode_idx || storage_time - last_storage_update >= 1000000ULL) {
+			cached_total_space = get_total_storage();
+			cached_free_space = get_free_storage();
+			last_storage_update = storage_time;
+			last_storage_mode = mode_idx;
+		}
+		ImGui::Text("Free storage: %.2f %s / %.2f %s", format_size(cached_free_space), format_size_str(cached_free_space), format_size(cached_total_space), format_size_str(cached_total_space));
+		unsigned icons_downloaded, icons_total;
+		if (get_app_icon_download_progress(icons_downloaded, icons_total)) {
+			char text[40];
+			snprintf(text, sizeof(text), "Icons DL: %u / %u", icons_downloaded, icons_total);
+			ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(text).x);
+			ImGui::TextUnformatted(text);
+		}
 		ImGui::End();
 		
 		if (extra_menu_invoked) {
@@ -1925,20 +2210,30 @@ extract_libshacccg:
 				sceClibPrintf("Fatal error\n");
 				break;
 			}
-			if (hovered->blacklisted == APP_HARD_BLACKLISTED && hovered->state != APP_UNTRACKED) // Hardcoded blacklisted app can't be white/blacklisted
+			if (hovered->blacklisted == APP_HARD_BLACKLISTED && hovered->state != APP_UNTRACKED) { // Hardcoded blacklisted app can't be white/blacklisted
 				num_items--;
-			if (hovered->requirements)
+			}
+			if (hovered->requirements) {
 				num_items++;
-			if (strlen(hovered->screenshots) > 5)
+			}
+			if (strlen(hovered->screenshots) > 5) {
 				num_items++;
-			if (strlen(hovered->trailer) > 5)
+			}
+			if (strlen(hovered->trailer) > 5) {
 				num_items++;
-			if (strlen(hovered->source_page) > 5)
+			}
+			if (strlen(hovered->source_page) > 5) {
 				num_items++;
-			if (strlen(hovered->release_page) > 5)
+			}
+			if (strlen(hovered->release_page) > 5) {
 				num_items++;
-			if (hovered->trophies)
+			}
+			if (hovered->trophies) {
 				num_items++;
+			}
+			if (mode_idx == MODE_VITA_HBS && hovered->review_count > 0) {
+				num_items++;
+			}
 			int h = 33 + 24 * num_items;
 			int y = 272 - h / 2;
 			ImGui::SetNextWindowPos(ImVec2(280, y), ImGuiSetCond_Always);
@@ -1985,17 +2280,9 @@ extract_libshacccg:
 				}
 			}
 			if (hovered->state == APP_OUTDATED) {
-				if (ImGui::Button("Tag as Updated", ImVec2(-1.0f, 0.0f))) {
-					char fname[256];
-					if (mode_idx == MODE_VITA_HBS) {
-						sprintf(fname, "ux0:app/%s/hash.vdb", hovered->titleid);
-					} else {
-						sprintf(fname, "%spspemu/PSP/GAME/%s/hash.vdb", pspemu_dev, hovered->id);
-					}
-					SceUID f = sceIoOpen(fname, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_WRONLY, 0777);
-					sceIoWrite(f, hovered->hash, 32);
-					sceIoClose(f);
-					hovered->state = APP_UPDATED;
+				if (ImGui::Button("Tag as Updated", ImVec2(-1.0f, 0.0f)) &&
+					tag_app_as_updated(hovered, mode_idx == MODE_PSP_HBS)) {
+					filters_dirty = true;
 					extra_menu_invoked = false;
 					restore_app_focus = hovered;
 				}
@@ -2026,6 +2313,16 @@ extract_libshacccg:
 			if (hovered->trophies) {
 				if (ImGui::Button("View Available Trophies", ImVec2(-1.0f, 0.0f))) {
 					trophies_feature = FEATURE_LOADING;
+				}
+			}
+			if (mode_idx == MODE_VITA_HBS && hovered->review_count > 0) {
+				if (ImGui::Button("View Certified Reviews", ImVec2(-1.0f, 0.0f))) {
+					sprintf(reviews_view_id, "%s", hovered->id);
+					sprintf(reviews_view_name, "%s", hovered->name);
+					if (get_certified_reviews_status() != REVIEWS_LOADING) {
+						load_certified_reviews(reviews_view_id);
+					}
+					show_reviews = true;
 				}
 			}
 			if (hovered->requirements) {
@@ -2067,9 +2364,9 @@ extract_libshacccg:
 			}
 			if (ImGui::Button("View Changelog", ImVec2(-1.0f, 0.0f))) {
 				show_changelog = true;
-				char apps_json_path[288];
-				sprintf(apps_json_path, "%sapps.json", catalog_dir);
-				changelog = get_changelog(apps_json_path, hovered->id);
+				char list_path[288];
+				sprintf(list_path, "%s%s", catalog_dir, mode_idx == MODE_PSP_HBS ? "psp_apps.json" : "apps.json");
+				changelog = get_changelog(list_path, hovered->id);
 			}
 			ImGui::End();
 		}
@@ -2124,7 +2421,7 @@ extract_libshacccg:
 			ImGui::SetNextWindowPos(ImVec2(80, 55), ImGuiSetCond_Always);
 			ImGui::SetNextWindowSize(ImVec2(800, 472), ImGuiSetCond_Always);
 			ImGui::Begin(titlebar, nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
-			ImGui::TextWrapped(changelog ? changelog : "- First Release.");
+			ImGui::TextWrapped("%s", changelog ? changelog : "- First Release.");
 			ImGui::End();
 		}
 		
@@ -2137,7 +2434,64 @@ extract_libshacccg:
 			ImGui::TextWrapped(hovered->requirements);
 			ImGui::End();
 		}
-		
+
+		if (show_reviews) {
+			char titlebar[256];
+			sprintf(titlebar, "%s Reviews (%s to close)", reviews_view_name, SCE_CTRL_CANCEL_LITERAL);
+			ImGui::SetNextWindowPos(ImVec2(80, 55), ImGuiSetCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(800, 472), ImGuiSetCond_Always);
+			ImGui::Begin(titlebar, nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+			uint8_t status = get_certified_reviews_status();
+			if (strcmp(get_certified_reviews_id(), reviews_view_id)) {
+				if (status != REVIEWS_LOADING) {
+					load_certified_reviews(reviews_view_id);
+					status = get_certified_reviews_status();
+				} else {
+					ImGui::Text("Waiting for the previous reviews request...");
+				}
+			}
+			if (!strcmp(get_certified_reviews_id(), reviews_view_id)) {
+				if (status == REVIEWS_LOADING) {
+					ImGui::Text("Loading certified reviews...");
+				} else if (status == REVIEWS_ERROR) {
+					ImGui::TextWrapped("%s", get_certified_reviews_error());
+					if (ImGui::Button("Retry", ImVec2(-1.0f, 0.0f))) {
+						load_certified_reviews(reviews_view_id);
+					}
+				} else if (status == REVIEWS_READY) {
+					int count = get_certified_reviews_count();
+					if (count == 0) { // This should never happen...
+						ImGui::Text("No certified reviews available.");
+					} else {
+						ImGui::TextColored(TextLabel, "Aggregate score:");
+						ImGui::SameLine(0.0f, 8.0f);
+						char average_text[32];
+						sprintf(average_text, "%.2f / 100", get_certified_reviews_average());
+						draw_score_text(get_certified_reviews_average(), average_text);
+						ImGui::SameLine(0.0f, 8.0f);
+						ImGui::Text("(%d reviews)", count);
+						ImGui::Separator();
+						const std::vector<review> &entries = get_certified_reviews();
+						for (size_t i = 0; i < entries.size(); i++) {
+							const review &review = entries[i];
+							char reviewer_label[256];
+							sprintf(reviewer_label, "Certified Review from %s###review_%u", review.reviewer.c_str(), (unsigned)i);
+							float score_width = ImGui::CalcTextSize("100.00 / 100").x;
+							float label_width = ImGui::GetContentRegionAvail().x - score_width - 16.0f;
+							ImGui::Selectable(reviewer_label, false, 0, ImVec2(label_width, 0.0f));
+							ImGui::SameLine(0.0f, 16.0f);
+							char score_text[32];
+							sprintf(score_text, "%.2f / 100", review.score);
+							draw_score_text(review.score, score_text);
+							ImGui::TextWrapped("%s", review.comment.c_str());
+							ImGui::Separator();
+						}
+					}
+				}
+			}
+			ImGui::End();
+		}
+
 		if (trophies_feature == FEATURE_ON) {
 			char titlebar[256];
 			sprintf(titlebar, "%s Trophies (%s to close)", hovered->name, SCE_CTRL_CANCEL_LITERAL);
@@ -2168,7 +2522,7 @@ extract_libshacccg:
 		
 		// Extra controls handling
 		sceCtrlPeekBufferPositive(0, &pad, 1);
-		if (pad.buttons & SCE_CTRL_LTRIGGER && !(oldpad & SCE_CTRL_LTRIGGER) && !trailer_feature && !screenshots_feature && !show_changelog && !show_requirements && !trophies_feature && !extra_menu_invoked) {
+		if (pad.buttons & SCE_CTRL_LTRIGGER && !(oldpad & SCE_CTRL_LTRIGGER) && !trailer_feature && !screenshots_feature && !show_changelog && !show_requirements && !show_reviews && !trophies_feature && !extra_menu_invoked) {
 			calculate_right_len = true;
 			old_sort_idx = -1;
 			sort_idx = 0;
@@ -2176,13 +2530,14 @@ extract_libshacccg:
 			mode_idx = (mode_idx + 1) % MODES_NUM;
 			go_to_top = true;
 			dirty_filter = true;
-		} else if (pad.buttons & SCE_CTRL_RTRIGGER && !(oldpad & SCE_CTRL_RTRIGGER) && !trailer_feature && !screenshots_feature && !show_changelog && !show_requirements && !trophies_feature && !extra_menu_invoked) {
-			if (mode_idx == MODE_THEMES)
+		} else if (pad.buttons & SCE_CTRL_RTRIGGER && !(oldpad & SCE_CTRL_RTRIGGER) && !trailer_feature && !screenshots_feature && !show_changelog && !show_requirements && !show_reviews && !trophies_feature && !extra_menu_invoked) {
+			if (mode_idx == MODE_THEMES) {
 				sort_idx = (sort_idx + 1) % (sizeof(sort_modes_themes_str) / sizeof(sort_modes_themes_str[0]));
-			else
-				sort_idx = (sort_idx + 1) % (sizeof(sort_modes_apps_str) / sizeof(sort_modes_apps_str[0]));
+			} else {
+				sort_idx = (sort_idx + 1) % get_sort_modes_count();
+			}
 			go_to_top = true;
-		} else if (pad.buttons & SCE_CTRL_START && !(oldpad & SCE_CTRL_START) && hovered && (strlen(hovered->screenshots) > 5 || mode_idx == MODE_THEMES || strlen(hovered->trailer) > 5) && !show_changelog && !show_requirements && !trophies_feature) {
+		} else if (pad.buttons & SCE_CTRL_START && !(oldpad & SCE_CTRL_START) && hovered && (strlen(hovered->screenshots) > 5 || mode_idx == MODE_THEMES || strlen(hovered->trailer) > 5) && !show_changelog && !show_requirements && !show_reviews && !trophies_feature) {
 			if (mode_idx == MODE_THEMES) {
 				if (screenshots_feature) {
 					screenshots_feature = FEATURE_OFF;
@@ -2213,7 +2568,7 @@ extract_libshacccg:
 					screenshots_feature = FEATURE_LOADING;
 				}
 			}
-		} else if (pad.buttons & SCE_CTRL_SELECT && !(oldpad & SCE_CTRL_SELECT) && !trailer_feature && !screenshots_feature && !show_changelog && !show_requirements && !trophies_feature) {
+		} else if (pad.buttons & SCE_CTRL_SELECT && !(oldpad & SCE_CTRL_SELECT) && !trailer_feature && !screenshots_feature && !show_changelog && !show_requirements && !show_reviews && !trophies_feature) {
 			if (mode_idx == MODE_THEMES) {
 				shuffle_themes = !shuffle_themes;
 				ThemeSelection *g = themes;
@@ -2240,7 +2595,7 @@ extract_libshacccg:
 					extra_menu_invoked = true;
 				}
 			}
-		} else if (pad.buttons & SCE_CTRL_LEFT && !(oldpad & SCE_CTRL_LEFT) && !trailer_feature && !show_changelog && !show_requirements && !trophies_feature && (!extra_menu_invoked || screenshots_feature)) {
+		} else if (pad.buttons & SCE_CTRL_LEFT && !(oldpad & SCE_CTRL_LEFT) && !trailer_feature && !show_changelog && !show_requirements && !show_reviews && !trophies_feature && (!extra_menu_invoked || screenshots_feature)) {
 			if (screenshots_feature)
 				cur_ss_idx--;
 			else {
@@ -2248,13 +2603,17 @@ extract_libshacccg:
 				decrement_stack_idx = 0;
 				decremented_app = nullptr;
 			}
-		} else if (pad.buttons & SCE_CTRL_RIGHT && !(oldpad & SCE_CTRL_RIGHT) && !trailer_feature && !show_changelog && !show_requirements && !trophies_feature && (!extra_menu_invoked || screenshots_feature)) {
+		} else if (pad.buttons & SCE_CTRL_RIGHT && !(oldpad & SCE_CTRL_RIGHT) && !trailer_feature && !show_changelog && !show_requirements && !show_reviews && !trophies_feature && (!extra_menu_invoked || screenshots_feature)) {
 			if (screenshots_feature)
 				cur_ss_idx++;
 			else
 				fast_increment = true;
 		} else if (pad.buttons & SCE_CTRL_CANCEL && !(oldpad & SCE_CTRL_CANCEL)) {
-			if (show_changelog) {
+			if (show_reviews) {
+				show_reviews = false;
+				if (!extra_menu_invoked)
+					restore_app_focus = hovered;
+			} else if (show_changelog) {
 				show_changelog = false;
 				free(changelog);
 			} else if (show_requirements) {
@@ -2286,10 +2645,10 @@ extract_libshacccg:
 				restore_app_focus = hovered;
 			} else
 				go_to_top = true;
-		} else if (pad.buttons & SCE_CTRL_TRIANGLE && !(oldpad & SCE_CTRL_TRIANGLE) && !trailer_feature && !screenshots_feature && !show_requirements && !trophies_feature && !show_changelog && !extra_menu_invoked) {
+		} else if (pad.buttons & SCE_CTRL_TRIANGLE && !(oldpad & SCE_CTRL_TRIANGLE) && !trailer_feature && !screenshots_feature && !show_requirements && !show_reviews && !trophies_feature && !show_changelog && !extra_menu_invoked) {
 			init_interactive_ime_dialog("Insert search term", app_name_filter);
 			go_to_top = true;
-		} else if (pad.buttons & SCE_CTRL_SQUARE && !(oldpad & SCE_CTRL_SQUARE) && !trailer_feature && !screenshots_feature && !show_requirements && !trophies_feature && !show_changelog && !extra_menu_invoked) {
+		} else if (pad.buttons & SCE_CTRL_SQUARE && !(oldpad & SCE_CTRL_SQUARE) && !trailer_feature && !screenshots_feature && !show_requirements && !show_reviews && !trophies_feature && !show_changelog && !extra_menu_invoked) {
 			if (mode_idx == MODE_VITA_HBS || mode_idx == MODE_PSP_HBS) {
 				if (hovered) {
 					if (hovered->favorites) {
@@ -2336,9 +2695,11 @@ extract_libshacccg:
 					} while (state);
 					scePromoterUtilTerm();
 				} else {
-					char tmp_path[256];
-					sprintf(tmp_path, "%spspemu/PSP/GAME/%s", pspemu_dev, to_uninstall->id);
-					recursive_rmdir(tmp_path);
+					if (to_uninstall->folder[0]) {
+						char tmp_path[256];
+						sprintf(tmp_path, "%spspemu/PSP/GAME/%s", pspemu_dev, to_uninstall->folder);
+						recursive_rmdir(tmp_path);
+					}
 				}
 				to_uninstall->state = APP_UNTRACKED;
 			}
@@ -2412,8 +2773,7 @@ extract_libshacccg:
 									memset(&msg_res, 0, sizeof(SceMsgDialogResult));
 									sceMsgDialogGetResult(&msg_res);
 									sceMsgDialogTerm();
-									if (msg_res.buttonId == SCE_MSG_DIALOG_BUTTON_ID_YES) {
-										download_file(CATALOG_KUBRIDGE_SKPRX, "Downloading kubridge.skprx", false, -1, -1, anti_burn_in_texture);
+									if (msg_res.buttonId == SCE_MSG_DIALOG_BUTTON_ID_YES && download_file(CATALOG_KUBRIDGE_SKPRX, "Downloading kubridge.skprx", false, -1, -1, anti_burn_in_texture)) {
 										if (kubridge_state == KUBRIDGE_UR0) {
 											copy_file(TEMP_DOWNLOAD_NAME, "ur0:tai/kubridge.skprx");
 											sceIoRemove(TEMP_DOWNLOAD_NAME);
@@ -2433,8 +2793,7 @@ extract_libshacccg:
 								memset(&msg_res, 0, sizeof(SceMsgDialogResult));
 								sceMsgDialogGetResult(&msg_res);
 								sceMsgDialogTerm();
-								if (msg_res.buttonId == SCE_MSG_DIALOG_BUTTON_ID_YES) {
-									download_file(CATALOG_KUBRIDGE_SKPRX, "Downloading kubridge.skprx", false, -1, -1, anti_burn_in_texture);
+								if (msg_res.buttonId == SCE_MSG_DIALOG_BUTTON_ID_YES && download_file(CATALOG_KUBRIDGE_SKPRX, "Downloading kubridge.skprx", false, -1, -1, anti_burn_in_texture)) {
 									if (use_ur0_config) {
 										copy_file(TEMP_DOWNLOAD_NAME, "ur0:tai/kubridge.skprx");
 										sceIoRemove(TEMP_DOWNLOAD_NAME);
@@ -2532,7 +2891,7 @@ extract_libshacccg:
 						char *dummy;
 						uint64_t sz = strtoull(to_download->size, &dummy, 10);
 						uint64_t sz2 = strtoull(to_download->data_size, &dummy, 10);
-						if (free_space < (sz + sz2) * 2) {
+						if (get_free_storage() < (sz + sz2) * 2) {
 							init_msg_dialog("Not enough free storage to install this application. Installation aborted.");
 							while (sceMsgDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED) {
 								draw_simple_texture(anti_burn_in_texture);
@@ -2542,7 +2901,10 @@ extract_libshacccg:
 							sceMsgDialogTerm();
 							continue;
 						}
-						sprintf(download_link, "https://www.rinnegatamante.eu/vitadb/get_psarc_data.php?id=%s", to_download->id);
+						if (using_vitadb_legacy)
+							sprintf(download_link, "%s/get_psarc_data.php?id=%s", VITADB_LEGACY_BASE, to_download->id);
+						else
+							sprintf(download_link, "%s", to_download->data_link);
 						if (!download_file(download_link, "Downloading data files", true, -1, -1, anti_burn_in_texture)) {
 							to_download = nullptr;
 							sceIoRemove(TEMP_DOWNLOAD_NAME);
@@ -2579,7 +2941,7 @@ extract_libshacccg:
 				// Check if enough storage is left for the install
 				char *dummy;
 				uint64_t sz = strtoull(to_download->size, &dummy, 10);
-				if (free_space < sz * 2) {
+				if (get_free_storage() < sz * 2) {
 					init_msg_dialog("Not enough free storage to install this application. Installation aborted.");
 					while (sceMsgDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED) {
 						draw_simple_texture(anti_burn_in_texture);
@@ -2597,7 +2959,7 @@ extract_libshacccg:
 						recursive_rmdir(TEMP_DATA_DIR);
 					continue;
 				}
-				if (!strcmp(to_download->id, SELF_CATALOG_ID)) { // Updating NeoVitaDB Downloader
+				if (mode_idx == MODE_VITA_HBS && !using_vitadb_legacy && !strcmp(to_download->id, SELF_CATALOG_ID)) { // Updating NeoVitaDB Downloader
 					uint32_t header;
 					SceUID hf = sceIoOpen(TEMP_DOWNLOAD_NAME, SCE_O_RDONLY, 0777);
 					sceIoRead(hf, &header, 4);
@@ -2758,7 +3120,7 @@ skip_install:
 			sprintf(dl_url, CATALOG_TROPHIES_FMT, hovered->titleid);
 			download_file(dl_url, "Downloading trophies data", false, -1, -1, anti_burn_in_texture);
 			SceUID f = sceIoOpen(TEMP_DOWNLOAD_NAME, SCE_O_RDONLY, 0777);
-			size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+			size_t sz = f >= 0 ? sceIoLseek(f, 0, SCE_SEEK_END) : 0;
 			sceIoLseek(f, 0, SCE_SEEK_SET);
 			char *trp_data = (char *)malloc(sz + 1);
 			sceIoRead(f, trp_data, sz);
@@ -2811,24 +3173,17 @@ skip_install:
 		// Queued trailer request
 		if (trailer_feature == FEATURE_LOADING) {
 			if (has_animated_bg) {
-				video_close();
+				video_suspend_background();
 			}
 			
 			// Kill old audio playback
-			SceKernelThreadInfo info;
-			info.size = sizeof(SceKernelThreadInfo);
-			int res = sceKernelGetThreadInfo(audio_thd, &info);
-			if (res >= 0) {
-				kill_audio_thread = true;
-				while (sceKernelGetThreadInfo(audio_thd, &info) >= 0) {
-					sceKernelDelayThread(1000);
-				}
-			}
+			stop_background_music();
 			
 			// Start trailer streaming
 			char trailer_url[256];
 			sprintf(trailer_url, CATALOG_VIDEO_FMT, hovered->trailer);
-			trailer_feature = video_open(trailer_url) ? FEATURE_ON : FEATURE_OFF;
+			video_open(trailer_url);
+			trailer_feature = FEATURE_ON;
 		}
 		
 		// Queued screenshots download
@@ -2892,6 +3247,7 @@ skip_install:
 			SceUID cfg_fd = sceIoOpen("ux0:data/NeoVitaDB/catalog.cfg", SCE_O_WRONLY | SCE_O_CREAT, 0777);
 			sceIoWrite(cfg_fd, pending_catalog_switch, strlen(pending_catalog_switch));
 			sceIoClose(cfg_fd);
+			stop_app_icon_downloads(); // queued icons belong to the previous catalog
 			init_catalog(); // rebuilds catalog_base/catalog_dir/CATALOG_* for the new catalog; safe to call again mid-session
 
 			reset_apps_database(false);
@@ -2901,6 +3257,12 @@ skip_install:
 			old_hovered = nullptr;
 			to_download = nullptr;
 			to_uninstall = nullptr;
+			restore_app_focus = nullptr;
+			decremented_app = nullptr;
+			decrement_stack_idx = 0;
+			fast_increment = fast_decrement = false;
+			sort_idx = sort_idx < get_sort_modes_count() ? sort_idx : 0;
+			filters_dirty = dirty_filter = true;
 			old_sort_idx = -1;
 
 			char icons_db_path[288];
@@ -2914,13 +3276,7 @@ skip_install:
 
 			char apps_json_path[288];
 			sprintf(apps_json_path, "%sapps.json", catalog_dir);
-			SceUID thd = sceKernelCreateThread("Apps List Downloader", &appListThread, 0x10000100, 0x100000, 0, 0, NULL);
-			sceKernelStartThread(thd, 0, NULL);
-			do {
-				draw_downloader_dialog(downloader_pass, downloaded_bytes, total_bytes, "Downloading apps list", 1, true, anti_burn_in_texture);
-				res = sceKernelGetThreadInfo(thd, &info);
-			} while (info.status <= SCE_THREAD_DORMANT && res >= 0);
-			sceKernelWaitThreadEnd(thd, NULL, NULL);
+			download_app_list(appListThread, "Downloading apps list", anti_burn_in_texture);
 			bool switch_ok = using_vitadb_legacy ? populate_apps_database_vitadb_legacy(apps_json_path, false) : populate_apps_database(apps_json_path, false);
 			if (!switch_ok) {
 				init_msg_dialog("The selected catalog is offline or unreachable. Reverting to the previous catalog.");
@@ -2934,6 +3290,7 @@ skip_install:
 				cfg_fd = sceIoOpen("ux0:data/NeoVitaDB/catalog.cfg", SCE_O_WRONLY | SCE_O_CREAT, 0777);
 				sceIoWrite(cfg_fd, previous_catalog_base, strlen(previous_catalog_base));
 				sceIoClose(cfg_fd);
+				stop_app_icon_downloads();
 				init_catalog();
 				reset_apps_database(false);
 				reset_apps_database(true);
@@ -2942,6 +3299,12 @@ skip_install:
 				old_hovered = nullptr;
 				to_download = nullptr;
 				to_uninstall = nullptr;
+				restore_app_focus = nullptr;
+				decremented_app = nullptr;
+				decrement_stack_idx = 0;
+				fast_increment = fast_decrement = false;
+				sort_idx = sort_idx < get_sort_modes_count() ? sort_idx : 0;
+				filters_dirty = dirty_filter = true;
 				old_sort_idx = -1; // see the identical comment on the successful-switch path above
 				populate_daemon_blacklist();
 				populate_favorites();
@@ -2960,22 +3323,17 @@ skip_install:
 				extract_zip_file(TEMP_DOWNLOAD_NAME, "ux0:data/NeoVitaDB/", false);
 			}
 			
-			download_file("https://github.com/CatoTheYounger97/vitaDB_themes/releases/download/Nightly/themes.json", "Downloading themes list", false, -1, -1, anti_burn_in_texture);
-			sceIoRemove("ux0:data/NeoVitaDB/themes.json");
-			sceIoRename(TEMP_DOWNLOAD_NAME, "ux0:data/NeoVitaDB/themes.json");
+			if (download_file("https://github.com/CatoTheYounger97/vitaDB_themes/releases/download/Nightly/themes.json", "Downloading themes list", false, -1, -1, anti_burn_in_texture)) {
+				sceIoRemove("ux0:data/NeoVitaDB/themes.json");
+				sceIoRename(TEMP_DOWNLOAD_NAME, "ux0:data/NeoVitaDB/themes.json");
+			}
 			populate_themes_database("ux0:data/NeoVitaDB/themes.json");
 		}
 		
 		// PSP database update required
 		if (mode_idx == MODE_PSP_HBS && !psp_apps && !psp_apps_fetch_failed) {
 			setup_anti_burn_in();
-			SceUID thd = sceKernelCreateThread("Apps List Downloader", &appPspListThread, 0x10000100, 0x100000, 0, 0, NULL);
-			sceKernelStartThread(thd, 0, NULL);
-			do {
-				draw_downloader_dialog(downloader_pass, downloaded_bytes, total_bytes, "Downloading PSP apps list", 1, true, anti_burn_in_texture);
-				res = sceKernelGetThreadInfo(thd, &info);
-			} while (info.status <= SCE_THREAD_DORMANT && res >= 0);
-			sceKernelWaitThreadEnd(thd, NULL, NULL);
+			download_app_list(appPspListThread, "Downloading PSP apps list", anti_burn_in_texture);
 			char psp_apps_json_path[288];
 			sprintf(psp_apps_json_path, "%spsp_apps.json", catalog_dir);
 			bool psp_ok = using_vitadb_legacy ? populate_apps_database_vitadb_legacy(psp_apps_json_path, true) : populate_apps_database(psp_apps_json_path, true);
@@ -2993,6 +3351,8 @@ skip_install:
 		}
 	}
 
+	stop_app_icon_downloads();
+
 	// Installing update
 	if (to_download) {
 		if (strlen(boot_params) > 0) { // On-demand app updater
@@ -3000,30 +3360,32 @@ skip_install:
 			char hb_url[256], hb_message[256];
 			sprintf(hb_url, "%s", to_download->url);
 			sprintf(hb_message, "Downloading %s", to_download->name);
-			download_file(hb_url, hb_message);
+			bool is_downloaded = download_file(hb_url, hb_message);
 			sceIoMkdir(TEMP_INSTALL_DIR, 0777);
-			extract_zip_file(TEMP_DOWNLOAD_NAME, TEMP_INSTALL_PATH, false);
+			is_downloaded = is_downloaded && extract_zip_file(TEMP_DOWNLOAD_NAME, TEMP_INSTALL_PATH, false);
 			sceIoRemove(TEMP_DOWNLOAD_NAME);
-			if (strlen(to_download->aux_hash) > 0) {
-				f = sceIoOpen(AUX_HASH_FILE, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_WRONLY, 0777);
-				sceIoWrite(f, to_download->aux_hash, 32);
+			if (is_downloaded) {
+				if (strlen(to_download->aux_hash) > 0) {
+					f = sceIoOpen(AUX_HASH_FILE, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_WRONLY, 0777);
+					sceIoWrite(f, to_download->aux_hash, 32);
+					sceIoClose(f);
+				}
+				f = sceIoOpen(HASH_FILE, SCE_O_WRONLY | SCE_O_TRUNC | SCE_O_CREAT, 0777);
+				sceIoWrite(f, to_download->hash, 32);
 				sceIoClose(f);
+				makeHeadBin(TEMP_INSTALL_DIR);
+				scePromoterUtilInit();
+				scePromoterUtilityPromotePkg(TEMP_INSTALL_DIR, 0);
+				int state = 0;
+				do {
+					int ret = scePromoterUtilityGetState(&state);
+					if (ret < 0)
+						break;
+					draw_text_dialog("Installing the update", true, false);
+					vglSwapBuffers(GL_TRUE);
+				} while (state);
+				scePromoterUtilTerm();
 			}
-			f = sceIoOpen(HASH_FILE, SCE_O_WRONLY | SCE_O_TRUNC | SCE_O_CREAT, 0777);
-			sceIoWrite(f, to_download->hash, 32);
-			sceIoClose(f);
-			makeHeadBin(TEMP_INSTALL_DIR);
-			scePromoterUtilInit();
-			scePromoterUtilityPromotePkg(TEMP_INSTALL_DIR, 0);
-			int state = 0;
-			do {
-				int ret = scePromoterUtilityGetState(&state);
-				if (ret < 0)
-					break;
-				draw_text_dialog("Installing the update", true, false);
-				vglSwapBuffers(GL_TRUE);
-			} while (state);
-			scePromoterUtilTerm();
 			if (sceIoGetstat(TEMP_INSTALL_DIR, &st) >= 0) {
 				init_msg_dialog("The installation process failed.");
 				while (sceMsgDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED) {
@@ -3035,7 +3397,7 @@ skip_install:
 			}
 		} else { // NeoVitaDB Downloader auto-updater
 			download_file(to_download->url, "Downloading update");
-			uint32_t header;
+			uint32_t header = 0;
 			SceUID hf = sceIoOpen(TEMP_DOWNLOAD_NAME, SCE_O_RDONLY, 0777);
 			sceIoRead(hf, &header, 4);
 			sceIoClose(hf);
@@ -3066,5 +3428,6 @@ skip_install:
 		sceMsgDialogTerm();
 	}
 	
+	preview_cache_shutdown();
 	return 0;
 }

@@ -34,8 +34,11 @@ add_executable(VitaDB
 	source/network.cpp
 	source/player.cpp
 	source/promoter.cpp
+	source/preview_cache.cpp
 	source/renderer.cpp
+	source/reviews.cpp
 	source/sha1.c
+	source/theme_video.cpp
 	source/unzip.c
 	source/utils.cpp
 )
@@ -71,6 +74,7 @@ target_link_libraries(VitaDB
 	taihen_stub
 	kubridge_stub
 	SceAvPlayer_stub
+	SceVideodec_stub
 	SceAppMgr_stub
 	SceAppUtil_stub
 	SceAudio_stub
@@ -175,6 +179,6 @@ vita_create_vpk(NeoVitaDB.vpk ${VITA_TITLEID} eboot.bin
 		${CMAKE_SOURCE_DIR}/trophy.png trophy.png
 		${CMAKE_SOURCE_DIR}/star.png star.png
 		${CMAKE_SOURCE_DIR}/crank.png crank.png
-		${CMAKE_SOURCE_DIR}/slop.png slop.png
+		${CMAKE_SOURCE_DIR}/ai.png ai.png
 		${CMAKE_SOURCE_DIR}/livearea/icon0.png icon0.png
 )
