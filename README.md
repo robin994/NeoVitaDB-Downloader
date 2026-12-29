@@ -88,7 +88,7 @@ It's also possible to add more blacklisted homebrews (for example, if you use a 
 
 ## Changelog
 
-### Unreleased
+### v.2.9.2
 - VitaDB basecode upgraded to v2.9:
   - Faster boot, sorting, filtering and scrolling; app icons are now loaded asynchronously.
   - Missing icons are downloaded in background (progress shown on the bottom right of the screen).
