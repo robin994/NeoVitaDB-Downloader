@@ -1448,8 +1448,8 @@ extract_libshacccg:
 	float right_len = 0.0f;
 	float text_diff_len = 0.0f;
 	float text_diff_len2 = 0.0f;
-	uint32_t oldpad;
-	int filtered_entries;
+	uint32_t oldpad = 0;
+	int filtered_entries = 0;
 	AppSelection *decrement_stack[4096];
 	AppSelection *decremented_app = nullptr;
 	ThemeSelection *to_install = nullptr;

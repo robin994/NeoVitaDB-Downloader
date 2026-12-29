@@ -386,6 +386,20 @@ struct AppsParserState {
 	}
 };
 
+// Some catalog entries have title ids padded with spaces.
+static void trim_value(char *value) {
+	char *start = value;
+	while (isspace((unsigned char)*start)) {
+		start++;
+	}
+	size_t len = strlen(start);
+	while (len && isspace((unsigned char)start[len - 1])) {
+		len--;
+	}
+	memmove(value, start, len);
+	value[len] = 0;
+}
+
 static AppSelection *create_app_node() {
 	AppSelection *node = (AppSelection *)calloc(1, sizeof(AppSelection));
 	node->state = APP_UNTRACKED;
@@ -470,6 +484,7 @@ bool populate_apps_database(const char *file, bool is_psp) {
 		}
 		ptr = read_json_field(node->date, ptr, "date");
 		ptr = read_json_field(node->titleid, ptr, "titleid");
+		trim_value(node->titleid);
 		ptr = read_json_field(node->screenshots, ptr, "screenshots");
 		ptr = get_value_from_json(node->desc, ptr, "long_description", &node->desc);
 		node->desc = node->desc ? unescape(node->desc) : strdup("");
@@ -617,6 +632,7 @@ bool populate_apps_database_vitadb_legacy(const char *file, bool is_psp) {
 		ptr = read_json_field(node->id, ptr, "id");
 		ptr = read_json_field(node->date, ptr, "date");
 		ptr = read_json_field(node->titleid, ptr, "titleid");
+		trim_value(node->titleid);
 		ptr = read_json_field(node->screenshots, ptr, "screenshots");
 		ptr = get_value_from_json(node->desc, ptr, "long_description", &node->desc);
 		node->desc = node->desc ? unescape(node->desc) : strdup("");
